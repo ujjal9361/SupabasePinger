@@ -5,50 +5,74 @@ on:
     - cron: '0 0 */3 * *'
   workflow_dispatch:
 
+permissions:
+  actions: write   # lets the keep-alive step re-enable this workflow
+  contents: read
+
 jobs:
   ping-projects:
     runs-on: ubuntu-latest
     steps:
-      - name: Ping Both Supabase Projects
+      - name: Ping both Supabase projects
         env:
           URL_1: ${{ secrets.SUPABASE_URL_1 }}
           KEY_1: ${{ secrets.SUPABASE_KEY_1 }}
           URL_2: ${{ secrets.SUPABASE_URL_2 }}
           KEY_2: ${{ secrets.SUPABASE_KEY_2 }}
         run: |
+          # Ping every project even if an earlier one fails, then report.
           failed=0
 
-          # Project 1
-          echo "Pinging Project 1: $URL_1"
-          response_1=$(curl -s -o /dev/null -w "%{http_code}" \
-            -X GET "${URL_1}/rest/v1/ping_log?select=id&limit=1" \
-            -H "apikey: ${KEY_1}" \
-            -H "Authorization: Bearer ${KEY_1}")
-          
-          echo "HTTP Status: $response_1"
-          if [ "$response_1" -ne 200 ]; then
-            echo "Failed to ping Project 1"
-            failed=1
-          fi
+          ping() {
+            local name="$1" url="${2%/}" key="$3"
+            if [ -z "$url" ] || [ -z "$key" ]; then
+              echo "::error::$name: SUPABASE_URL or SUPABASE_KEY secret is empty"
+              failed=1
+              return
+            fi
 
-          echo "-----------------------------------"
+            local code
+            code=$(curl -s -o /dev/null -w "%{http_code}" \
+              --retry 3 --retry-all-errors --retry-delay 10 --max-time 30 \
+              "${url}/rest/v1/ping_log?select=id&limit=1" \
+              -H "apikey: ${key}" \
+              -H "Authorization: Bearer ${key}") || true
 
-          # Project 2
-          echo "Pinging Project 2: $URL_2"
-          response_2=$(curl -s -o /dev/null -w "%{http_code}" \
-            -X GET "${URL_2}/rest/v1/ping_log?select=id&limit=1" \
-            -H "apikey: ${KEY_2}" \
-            -H "Authorization: Bearer ${KEY_2}")
-          
-          echo "HTTP Status: $response_2"
-          if [ "$response_2" -ne 200 ]; then
-            echo "Failed to ping Project 2"
-            failed=1
-          fi
+            case "$code" in
+              200)
+                echo "$name: OK (HTTP 200)" ;;
+              000)
+                echo "::error::$name: could not reach the project. The URL is wrong or the project was deleted."
+                failed=1 ;;
+              540)
+                echo "::error::$name: the project is paused. Restore it in the Supabase dashboard."
+                failed=1 ;;
+              401|403)
+                echo "::error::$name: HTTP $code. The API key is wrong or was rotated."
+                failed=1 ;;
+              404)
+                echo "::error::$name: HTTP 404. The ping_log table does not exist or is not exposed."
+                failed=1 ;;
+              *)
+                echo "::error::$name: unexpected HTTP $code"
+                failed=1 ;;
+            esac
+          }
+
+          ping "Project 1" "$URL_1" "$KEY_1"
+          ping "Project 2" "$URL_2" "$KEY_2"
 
           if [ "$failed" -ne 0 ]; then
             echo "One or more pings failed."
             exit 1
-          else
-            echo "Both Supabase projects successfully pinged!"
           fi
+          echo "Both Supabase projects pinged."
+
+      # GitHub disables scheduled workflows after 60 days without repository
+      # activity. Re-enabling it through the API on every run keeps it alive
+      # without needing commits.
+      - name: Keep this workflow enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/supabase-ping.yml/enable"
